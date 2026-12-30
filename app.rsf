@@ -36,7 +36,6 @@ AccessControlInfo:
   CpuSpeed                      : 268MHz
   EnableL2Cache                 : false
   CanAccessCore2                : false
-  StackSize                     : 0x20000
 
   MemoryType                    : Application
   HandleTableSize               : 0x200
