@@ -24,8 +24,6 @@ concurrency:
 
 env:
   DKP_PACKAGES: "3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib"
-  # true: banner.png があれば bannertool で正規生成（壊れた .bnr の誤使用を防止）
-  # false: リポジトリ直下の banner.bnr を優先使用（正規3Dバナーを使う場合）
   PREFER_BANNER_PNG: "true"
 
 jobs:
@@ -55,7 +53,6 @@ jobs:
           if ! (dkp-pacman -Sy --noconfirm && dkp-pacman -S --noconfirm --needed ${DKP_PACKAGES}); then
             echo "::warning::dkp-pacman の同期に失敗しました（403等の可能性）。コンテナ内の既存ライブラリで続行します。"
           fi
-          # 必須ヘッダが存在するか事前チェック（なければコンパイル前に分かりやすく停止）
           if [ ! -f /opt/devkitpro/portlibs/3ds/include/curl/curl.h ]; then
             echo "::error::curl/curl.h が見つかりません。3ds-curl のインストールに失敗しています。"
             exit 1
@@ -71,15 +68,15 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -f Makefile ]; then
-            echo "::error::リポジトリ直下に Makefile が見つかりません。C++版ファイル構成を確認してください。"
+            echo "::error::リポジトリ直下に Makefile が見つかりません。"
             exit 1
           fi
           if [ ! -f app.rsf ]; then
-            echo "::error::リポジトリ直下に app.rsf が見つかりません（.cia 作成に必須）。StackSize: 0x20000 と soc:U 等を含む app.rsf を配置してください。"
+            echo "::error::リポジトリ直下に app.rsf が見つかりません（.cia 作成に必須）。"
             exit 1
           fi
           if ! grep -q "soc:U" app.rsf; then
-            echo "::warning::app.rsf に 'soc:U' が見当たりません。libcurl 通信（socInit）が実機で失敗する可能性があります。"
+            echo "::warning::app.rsf に 'soc:U' が見当たりません。"
           fi
 
           read_mk_var() {
@@ -141,17 +138,7 @@ jobs:
 
           url="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
             https://api.github.com/repos/3DSGuy/Project_CTR/releases \
-            | python3 - <<'PY' || true
-          import json, sys
-          data = json.load(sys.stdin)
-          for rel in data:
-              for asset in rel.get("assets", []):
-                  name = asset.get("name", "").lower()
-                  if "makerom" in name and "ubuntu" in name and "x86_64" in name and name.endswith(".zip"):
-                      print(asset["browser_download_url"])
-                      raise SystemExit(0)
-          PY
-          )"
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next((a["browser_download_url"] for r in d for a in r.get("assets",[]) if "makerom" in a.get("name","").lower() and "ubuntu" in a.get("name","").lower() and "x86_64" in a.get("name","").lower() and a.get("name","").lower().endswith(".zip")), ""))' || true)"
 
           installed=0
           if [ -n "$url" ]; then
@@ -199,22 +186,7 @@ jobs:
 
           url="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
             https://api.github.com/repos/Steveice10/bannertool/releases/latest \
-            | python3 - <<'PY' || true
-          import json, sys
-          data = json.load(sys.stdin)
-          assets = data.get("assets", [])
-          for a in assets:
-              name = a.get("name", "").lower()
-              if "linux" in name and name.endswith(".zip"):
-                  print(a["browser_download_url"])
-                  raise SystemExit(0)
-          for a in assets:
-              name = a.get("name", "").lower()
-              if name.endswith(".zip"):
-                  print(a["browser_download_url"])
-                  raise SystemExit(0)
-          PY
-          )"
+            | python3 -c 'import json,sys; assets=json.load(sys.stdin).get("assets",[]); u=[a["browser_download_url"] for a in assets if a.get("name","").lower().endswith(".zip")]; lu=[a["browser_download_url"] for a in assets if "linux" in a.get("name","").lower() and a.get("name","").lower().endswith(".zip")]; print((lu or u or [""])[0])' || true)"
 
           installed=0
           if [ -n "$url" ]; then
@@ -258,13 +230,11 @@ jobs:
           set -euo pipefail
           rm -rf build_cia && mkdir -p build_cia
 
-          # 1) icon_48.png (icon.png が無ければ簡易アイコンを自動生成)
-          python3 - <<'PY'
+          # 1) icon_48.png
+          python3 -c '
           import os
           from PIL import Image, ImageDraw, ImageFont
-
           resample = getattr(Image, "Resampling", Image).LANCZOS
-
           if os.path.isfile("icon.png"):
               img = Image.open("icon.png").convert("RGBA").resize((48, 48), resample)
               print("Using icon.png -> build_cia/icon_48.png")
@@ -282,7 +252,7 @@ jobs:
               draw.text(((48 - tw) // 2, (48 - th) // 2), text, fill=(255, 255, 255, 255), font=font)
               print("icon.png not found; generated placeholder build_cia/icon_48.png")
           img.save("build_cia/icon_48.png")
-          PY
+          '
 
           bannertool makesmdh \
             -s "${APP_TITLE}" \
@@ -302,11 +272,10 @@ jobs:
             echo "Copying prebuilt banner.bnr -> build_cia/banner.bnr"
             cp -f banner.bnr build_cia/banner.bnr
           else
-            # 音声を準備（banner_audio.wav が無ければ Python で 0.5秒の無音 WAV を生成）
             if [ -f banner_audio.wav ]; then
               ffmpeg -y -i banner_audio.wav -t 2.9 -ac 1 -ar 22050 -sample_fmt s16 build_cia/banner_audio.wav
             else
-              python3 - <<'PY'
+              python3 -c '
           import wave
           with wave.open("build_cia/banner_audio.wav", "wb") as w:
               w.setnchannels(2)
@@ -314,17 +283,14 @@ jobs:
               w.setframerate(22050)
               w.writeframes(b"\x00" * 44100)
           print("banner_audio.wav not found; generated silent WAV")
-          PY
+          '
             fi
 
-            # 256x128 バナーPNGを準備（banner.png が無ければ簡易画像を自動生成）
-            python3 - <<'PY'
+            python3 -c '
           import os
           from PIL import Image, ImageDraw, ImageFont, ImageOps
-
           resample = getattr(Image, "Resampling", Image).LANCZOS
           canvas = Image.new("RGBA", (256, 128), (30, 42, 74, 255))
-
           if os.path.isfile("banner.png"):
               src = Image.open("banner.png").convert("RGBA")
               fitted = ImageOps.contain(src, (256, 128), method=resample)
@@ -345,7 +311,7 @@ jobs:
               draw.text(((256 - tw) // 2, (128 - th) // 2), text, fill=(255, 255, 255, 255), font=font)
               print("banner.png not found; generated placeholder build_cia/banner_256x128.png")
           canvas.save("build_cia/banner_256x128.png")
-          PY
+          '
 
             bannertool makebanner \
               -i build_cia/banner_256x128.png \
@@ -364,7 +330,7 @@ jobs:
             echo "::error::banner.bnr が 700KB (716800 bytes) を超えています。"
             exit 1
           elif [ "$bnr_size" -ge 409600 ]; then
-            echo "::warning::banner.bnr が 400KB を超えています。実機で表示されない場合は軽量化を推奨します。"
+            echo "::warning::banner.bnr が 400KB を超えています。"
           fi
 
       - name: Build .elf, .3dsx, and .cia
