@@ -8,9 +8,9 @@ TARGET   := Gemini3DS
 SOURCES  := source
 BUILD    := build
 
-APP_TITLE       := Gemini3DS
-APP_DESCRIPTION := Gemini API client for Nintendo 3DS
-APP_AUTHOR      := Custom Build
+TARGET          := Claude3DS
+APP_TITLE       := Claude3DS
+APP_DESCRIPTION := Claude API client for Nintendo 3DS
 
 SRC      := $(wildcard $(SOURCES)/*.cpp)
 OBJ      := $(patsubst $(SOURCES)/%.cpp,$(BUILD)/%.o,$(SRC))
