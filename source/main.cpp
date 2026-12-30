@@ -19,15 +19,18 @@ extern "C" {
 }
 
 static constexpr size_t SOC_BUFFERSIZE = 0x100000; // 1 MiB
-static constexpr const char* API_KEY_DIR_BASE = "sdmc:/3ds";
-static constexpr const char* API_KEY_DIR      = "sdmc:/3ds/Gemini3DS";
-static constexpr const char* API_KEY_PATH     = "sdmc:/3ds/Gemini3DS/api_key.txt";
-static constexpr const char* GEMINI_API_BASE  = "https://generativelanguage.googleapis.com/v1beta/models/";
+static constexpr const char* API_KEY_DIR_BASE  = "sdmc:/3ds";
+static constexpr const char* API_KEY_DIR       = "sdmc:/3ds/Claude3DS";
+static constexpr const char* API_KEY_PATH      = "sdmc:/3ds/Claude3DS/api_key.txt";
+static constexpr const char* CLAUDE_API_URL    = "https://api.anthropic.com/v1/messages";
+static constexpr const char* ANTHROPIC_VERSION = "2026-10-21";
 
-// ※ モデルIDが見つからない(404)場合は、Google AI Studio で有効なモデル名に変更してください
+// ※ 404等のエラーが出た場合は Anthropic Console で有効なモデルIDに変更してください
 static const char* CHAT_MODELS[] = {
-    "gemini-2.5-flash",
-    "gemini-2.0-flash"
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "claude-opus-5-5",
+    "claude-sonnet-4-6"
 };
 static constexpr int NUM_CHAT_MODELS = static_cast<int>(sizeof(CHAT_MODELS) / sizeof(CHAT_MODELS[0]));
 
@@ -39,7 +42,7 @@ static constexpr float BOT_H = 240.0f;
 static constexpr float REPLY_SCALE = 0.45f;
 static constexpr float REPLY_LINE_H = 14.0f;
 static constexpr int   REPLY_VISIBLE_LINES = 14;
-static constexpr float REPLY_MAX_UNITS = 39.0f; // 半角換算の1行上限
+static constexpr float REPLY_MAX_UNITS = 39.0f;
 
 // ============================================================
 // 文字列・UTF-8 ユーティリティ
@@ -77,7 +80,7 @@ static void appendUtf8(std::string& out, uint32_t cp) {
         out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
         out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
     } else {
-        out.append("\xEF\xBF\xBD", 3); // U+FFFD
+        out.append("\xEF\xBF\xBD", 3);
     }
 }
 
@@ -111,8 +114,8 @@ static std::string jsonEscape(const std::string& s) {
 static float utf8CharWidthUnits(unsigned char leadByte) {
     if (leadByte < 0x80) return 1.0f;
     if ((leadByte & 0xE0) == 0xC0) return 1.5f;
-    if ((leadByte & 0xF0) == 0xE0) return 1.9f; // 日本語など
-    return 2.0f;                                // 絵文字など
+    if ((leadByte & 0xF0) == 0xE0) return 1.9f;
+    return 2.0f;
 }
 
 static size_t utf8SeqLen(unsigned char leadByte) {
@@ -144,10 +147,7 @@ static std::vector<std::string> wrapTextUtf8(const std::string& text, float maxU
     size_t i = 0;
     while (i < text.size()) {
         unsigned char c = static_cast<unsigned char>(text[i]);
-        if (c == '\r') {
-            ++i;
-            continue;
-        }
+        if (c == '\r') { ++i; continue; }
         if (c == '\n') {
             lines.push_back(cur);
             cur.clear();
@@ -164,8 +164,7 @@ static std::vector<std::string> wrapTextUtf8(const std::string& text, float maxU
         if (curW + w > maxUnits && !cur.empty()) {
             if (lastSpace != std::string::npos && lastSpace > 0 && c != ' ') {
                 lines.push_back(cur.substr(0, lastSpace));
-                std::string tail = cur.substr(lastSpace + 1);
-                cur = tail;
+                cur = cur.substr(lastSpace + 1);
                 curW = estimateLineUnits(cur);
                 lastSpace = std::string::npos;
                 if (curW + w > maxUnits && !cur.empty()) {
@@ -178,10 +177,7 @@ static std::vector<std::string> wrapTextUtf8(const std::string& text, float maxU
                 cur.clear();
                 curW = 0.0f;
                 lastSpace = std::string::npos;
-                if (c == ' ') {
-                    ++i;
-                    continue;
-                }
+                if (c == ' ') { ++i; continue; }
             }
         }
 
@@ -378,29 +374,15 @@ private:
         char c = s[pos];
 
         if (c == 'n') {
-            if (s.compare(pos, 4, "null") == 0) {
-                pos += 4;
-                out.type = JsonValue::Type::Null;
-                return true;
-            }
+            if (s.compare(pos, 4, "null") == 0) { pos += 4; out.type = JsonValue::Type::Null; return true; }
             return false;
         }
         if (c == 't') {
-            if (s.compare(pos, 4, "true") == 0) {
-                pos += 4;
-                out.type = JsonValue::Type::Bool;
-                out.boolVal = true;
-                return true;
-            }
+            if (s.compare(pos, 4, "true") == 0) { pos += 4; out.type = JsonValue::Type::Bool; out.boolVal = true; return true; }
             return false;
         }
         if (c == 'f') {
-            if (s.compare(pos, 5, "false") == 0) {
-                pos += 5;
-                out.type = JsonValue::Type::Bool;
-                out.boolVal = false;
-                return true;
-            }
+            if (s.compare(pos, 5, "false") == 0) { pos += 5; out.type = JsonValue::Type::Bool; out.boolVal = false; return true; }
             return false;
         }
         if (c == '"') {
@@ -411,24 +393,15 @@ private:
             ++pos;
             out.type = JsonValue::Type::Array;
             skipWs();
-            if (pos < s.size() && s[pos] == ']') {
-                ++pos;
-                return true;
-            }
+            if (pos < s.size() && s[pos] == ']') { ++pos; return true; }
             while (pos < s.size()) {
                 JsonValue elem;
                 if (!parseValue(elem, depth + 1)) return false;
-                out.arrVal.push_back(elem);
+                out.arrVal.push_back(std::move(elem));
                 skipWs();
                 if (pos >= s.size()) return false;
-                if (s[pos] == ',') {
-                    ++pos;
-                    continue;
-                }
-                if (s[pos] == ']') {
-                    ++pos;
-                    return true;
-                }
+                if (s[pos] == ',') { ++pos; continue; }
+                if (s[pos] == ']') { ++pos; return true; }
                 return false;
             }
             return false;
@@ -437,10 +410,7 @@ private:
             ++pos;
             out.type = JsonValue::Type::Object;
             skipWs();
-            if (pos < s.size() && s[pos] == '}') {
-                ++pos;
-                return true;
-            }
+            if (pos < s.size() && s[pos] == '}') { ++pos; return true; }
             while (pos < s.size()) {
                 skipWs();
                 std::string key;
@@ -450,18 +420,12 @@ private:
                 ++pos;
                 JsonValue val;
                 if (!parseValue(val, depth + 1)) return false;
-                out.objKeys.push_back(key);
-                out.objVals.push_back(val);
+                out.objKeys.push_back(std::move(key));
+                out.objVals.push_back(std::move(val));
                 skipWs();
                 if (pos >= s.size()) return false;
-                if (s[pos] == ',') {
-                    ++pos;
-                    continue;
-                }
-                if (s[pos] == '}') {
-                    ++pos;
-                    return true;
-                }
+                if (s[pos] == ',') { ++pos; continue; }
+                if (s[pos] == '}') { ++pos; return true; }
                 return false;
             }
             return false;
@@ -500,11 +464,11 @@ static void saveApiKey(const std::string& key) {
 }
 
 // ============================================================
-// Gemini API 通信
+// Claude Messages API 通信
 // ============================================================
 
 struct ChatMessage {
-    std::string role; // "user" or "model"
+    std::string role; // "user" or "assistant"
     std::string text;
 };
 
@@ -515,34 +479,34 @@ static size_t curlWriteCallback(void* contents, size_t size, size_t nmemb, void*
     return total;
 }
 
-static std::string buildGeminiPayload(
+static std::string buildClaudePayload(
+    const char* modelId,
     const std::vector<ChatMessage>& messages,
     const std::string& systemMessage,
-    float temperature,
-    float topP
+    int maxTokens
 ) {
     std::string json;
     json.reserve(512);
-    json += "{";
+    char hdr[160];
+    std::snprintf(hdr, sizeof(hdr), "{\"model\":\"%s\",\"max_tokens\":%d,", modelId, maxTokens);
+    json += hdr;
+
     if (!systemMessage.empty()) {
-        json += "\"system_instruction\":{\"parts\":[{\"text\":\"";
+        json += "\"system\":\"";
         json += jsonEscape(systemMessage);
-        json += "\"}]},";
+        json += "\",";
     }
-    json += "\"contents\":[";
+
+    json += "\"messages\":[";
     for (size_t i = 0; i < messages.size(); ++i) {
         if (i > 0) json += ",";
         json += "{\"role\":\"";
-        json += (messages[i].role == "model") ? "model" : "user";
-        json += "\",\"parts\":[{\"text\":\"";
+        json += (messages[i].role == "assistant") ? "assistant" : "user";
+        json += "\",\"content\":\"";
         json += jsonEscape(messages[i].text);
-        json += "\"}]}";
+        json += "\"}";
     }
-    char cfg[128];
-    std::snprintf(cfg, sizeof(cfg),
-                  "],\"generationConfig\":{\"temperature\":%.2f,\"topP\":%.2f}}",
-                  temperature, topP);
-    json += cfg;
+    json += "]}";
     return json;
 }
 
@@ -553,13 +517,12 @@ struct ApiResult {
     std::string tokenInfo;
 };
 
-static ApiResult sendGeminiRequest(
+static ApiResult sendClaudeRequest(
     const std::string& apiKey,
     const char* modelId,
     const std::vector<ChatMessage>& messages,
     const std::string& systemMessage,
-    float temperature,
-    float topP
+    int maxTokens
 ) {
     ApiResult res;
 
@@ -569,29 +532,29 @@ static ApiResult sendGeminiRequest(
         return res;
     }
 
-    std::string url = std::string(GEMINI_API_BASE) + modelId + ":generateContent";
-    std::string payload = buildGeminiPayload(messages, systemMessage, temperature, topP);
+    std::string payload = buildClaudePayload(modelId, messages, systemMessage, maxTokens);
     std::string responseBody;
 
     struct curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, "Content-Type: application/json");
     headers = curl_slist_append(headers, "Expect:");
-    std::string keyHeader = "x-goog-api-key: " + apiKey;
+    std::string verHeader = std::string("anthropic-version: ") + ANTHROPIC_VERSION;
+    headers = curl_slist_append(headers, verHeader.c_str());
+    std::string keyHeader = "x-api-key: " + apiKey;
     headers = curl_slist_append(headers, keyHeader.c_str());
 
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_URL, CLAUDE_API_URL);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload.c_str());
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(payload.size()));
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteCallback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBody);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Gemini3DS/1.0");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Claude3DS/1.0");
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
 
-    // 3DS は標準で CA 証明書バンドルを持たないため検証をスキップしています。
-    // 公開・常用する場合は romfs:/cacert.pem を同梱して CURLOPT_CAINFO を設定し、検証を有効にしてください。
+    // 3DSは標準CA証明書束を持たないため検証をスキップ
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
 
@@ -623,19 +586,13 @@ static ApiResult sendGeminiRequest(
         return res;
     }
 
-    const JsonValue* candidates = root.get("candidates");
-    const JsonValue* cand0 = candidates ? candidates->at(0) : nullptr;
-    if (cand0) {
-        const JsonValue* content = cand0->get("content");
-        const JsonValue* parts = content ? content->get("parts") : nullptr;
+    const JsonValue* content = root.get("content");
+    if (content && content->type == JsonValue::Type::Array) {
         std::string textOut;
-        if (parts && parts->type == JsonValue::Type::Array) {
-            for (const auto& part : parts->arrVal) {
-                const JsonValue* thought = part.get("thought");
-                if (thought && thought->type == JsonValue::Type::Bool && thought->boolVal) {
-                    continue;
-                }
-                const JsonValue* txt = part.get("text");
+        for (const auto& block : content->arrVal) {
+            const JsonValue* btype = block.get("type");
+            if (btype && btype->type == JsonValue::Type::String && btype->strVal == "text") {
+                const JsonValue* txt = block.get("text");
                 if (txt && txt->type == JsonValue::Type::String) {
                     textOut += txt->strVal;
                 }
@@ -646,17 +603,23 @@ static ApiResult sendGeminiRequest(
             res.ok = true;
             res.replyText = textOut;
             res.displayText = textOut;
-            const JsonValue* usage = root.get("usageMetadata");
-            const JsonValue* total = usage ? usage->get("totalTokenCount") : nullptr;
-            if (total && total->type == JsonValue::Type::Number) {
-                char tbuf[48];
-                std::snprintf(tbuf, sizeof(tbuf), "Tokens: %lld", static_cast<long long>(std::llround(total->numVal)));
-                res.tokenInfo = tbuf;
+            const JsonValue* usage = root.get("usage");
+            if (usage) {
+                const JsonValue* inTok = usage->get("input_tokens");
+                const JsonValue* outTok = usage->get("output_tokens");
+                long long sum = 0;
+                if (inTok && inTok->type == JsonValue::Type::Number) sum += static_cast<long long>(std::llround(inTok->numVal));
+                if (outTok && outTok->type == JsonValue::Type::Number) sum += static_cast<long long>(std::llround(outTok->numVal));
+                if (sum > 0) {
+                    char tbuf[48];
+                    std::snprintf(tbuf, sizeof(tbuf), "Tokens: %lld", sum);
+                    res.tokenInfo = tbuf;
+                }
             }
         } else {
-            const JsonValue* reason = cand0->get("finishReason");
-            res.displayText = "No text returned (finishReason: " +
-                ((reason && reason->type == JsonValue::Type::String) ? reason->strVal : std::string("UNKNOWN")) + ")";
+            const JsonValue* stopReason = root.get("stop_reason");
+            res.displayText = "No text returned (stop_reason: " +
+                ((stopReason && stopReason->type == JsonValue::Type::String) ? stopReason->strVal : std::string("UNKNOWN")) + ")";
         }
         return res;
     }
@@ -664,12 +627,8 @@ static ApiResult sendGeminiRequest(
     const JsonValue* errObj = root.get("error");
     const JsonValue* errMsg = errObj ? errObj->get("message") : nullptr;
     if (errMsg && errMsg->type == JsonValue::Type::String) {
-        const JsonValue* errCode = errObj->get("code");
-        long codeNum = (errCode && errCode->type == JsonValue::Type::Number)
-            ? static_cast<long>(std::llround(errCode->numVal))
-            : httpCode;
         char hdr[48];
-        std::snprintf(hdr, sizeof(hdr), "API Error (%ld): ", codeNum);
+        std::snprintf(hdr, sizeof(hdr), "API Error (%ld): ", httpCode);
         res.displayText = std::string(hdr) + errMsg->strVal;
         return res;
     }
@@ -733,13 +692,6 @@ enum class ScreenMode {
     Settings
 };
 
-static float clampRound(float val, float minV, float maxV) {
-    val = std::floor(val * 100.0f + 0.5f) / 100.0f;
-    if (val < minV) return minV;
-    if (val > maxV) return maxV;
-    return val;
-}
-
 int main(int argc, char* argv[]) {
     gfxInitDefault();
     C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
@@ -752,37 +704,33 @@ int main(int argc, char* argv[]) {
     g_uiBuf = C2D_TextBufNew(4096);
     g_replyBuf = C2D_TextBufNew(8192);
 
-    // ネットワーク初期化
     void* socBuffer = memalign(0x1000, SOC_BUFFERSIZE);
     bool netReady = false;
     if (socBuffer && R_SUCCEEDED(socInit(static_cast<u32*>(socBuffer), SOC_BUFFERSIZE))) {
         netReady = (curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
     }
 
-    // カラー定義
     const u32 clrBg     = C2D_Color32(255, 255, 255, 255);
     const u32 clrText   = C2D_Color32(20, 20, 20, 255);
     const u32 clrMuted  = C2D_Color32(110, 110, 110, 255);
-    const u32 clrAccent = C2D_Color32(215, 45, 45, 255);
+    const u32 clrAccent = C2D_Color32(198, 97, 63, 255); // Claudeっぽいテラコッタ色
     const u32 clrLine   = C2D_Color32(220, 220, 220, 255);
 
-    // 状態変数
     ScreenMode mode = ScreenMode::MainMenu;
     int menuSel = 0;
 
     std::string apiKey = loadApiKey();
     std::string systemMessage = "You are a helpful assistant.";
     std::string lastQuestion;
-    std::string lastModelReply;
+    std::string lastAssistantReply;
     std::string displayText = netReady
-        ? (apiKey.empty() ? "Select [Set API Key] to enter your Gemini API key." : "Ready. Select [Ask Question] to begin.")
+        ? (apiKey.empty() ? "Select [Set API Key] to enter your Claude API key." : "Ready. Select [Ask Question] to begin.")
         : "Error: Failed to initialize 3DS network (socInit).";
     std::string tokenInfo;
     std::vector<ChatMessage> history;
 
     int modelIdx = 0;
-    float temperature = 1.0f;
-    float topP = 0.95f;
+    int maxTokens = 1024;
 
     bool needWrap = true;
     std::vector<std::string> wrappedLines;
@@ -798,11 +746,9 @@ int main(int argc, char* argv[]) {
         needWrap = true;
     };
 
-    // 表示中の行だけ g_replyBuf にパース
     std::vector<C2D_Text> cachedLineTexts;
     int cachedScroll = -1;
     bool replyBufDirty = true;
-
     int scrollHoldTimer = 0;
 
     while (aptMainLoop()) {
@@ -813,7 +759,7 @@ int main(int argc, char* argv[]) {
         if (kDown & KEY_START) break;
 
         if (!pendingSend) {
-            int itemCount = 5;
+            int itemCount = (mode == ScreenMode::Settings) ? 4 : 5;
 
             if (kDown & KEY_DUP) {
                 menuSel = (menuSel - 1 + itemCount) % itemCount;
@@ -824,20 +770,17 @@ int main(int argc, char* argv[]) {
             if (mode == ScreenMode::Settings) {
                 if (kDown & KEY_DLEFT) {
                     if (menuSel == 0 && modelIdx > 0) --modelIdx;
-                    else if (menuSel == 1) temperature = clampRound(temperature - 0.1f, 0.0f, 2.0f);
-                    else if (menuSel == 2) topP = clampRound(topP - 0.05f, 0.0f, 1.0f);
+                    else if (menuSel == 1 && maxTokens > 256) maxTokens -= 256;
                 } else if (kDown & KEY_DRIGHT) {
                     if (menuSel == 0 && modelIdx < NUM_CHAT_MODELS - 1) ++modelIdx;
-                    else if (menuSel == 1) temperature = clampRound(temperature + 0.1f, 0.0f, 2.0f);
-                    else if (menuSel == 2) topP = clampRound(topP + 0.05f, 0.0f, 1.0f);
+                    else if (menuSel == 1 && maxTokens < 4096) maxTokens += 256;
                 } else if (kDown & KEY_B) {
                     mode = ScreenMode::MainMenu;
                     menuSel = 4;
                 } else if (kDown & KEY_A) {
-                    if (menuSel == 3) {
-                        temperature = 1.0f;
-                        topP = 0.95f;
-                    } else if (menuSel == 4) {
+                    if (menuSel == 2) {
+                        maxTokens = 1024;
+                    } else if (menuSel == 3) {
                         mode = ScreenMode::MainMenu;
                         menuSel = 4;
                     }
@@ -845,22 +788,22 @@ int main(int argc, char* argv[]) {
             } else {
                 if (kDown & KEY_A) {
                     std::string entered;
-                    if (menuSel == 0) { // Ask Question
+                    if (menuSel == 0) {
                         if (apiKey.empty()) {
-                            setDisplay("Please set your Gemini API key first.");
+                            setDisplay("Please set your Claude API key first.");
                         } else if (!netReady) {
                             setDisplay("Network is not ready.");
-                        } else if (promptText("Ask Gemini...", "", entered)) {
+                        } else if (promptText("Ask Claude...", "", entered)) {
                             pendingSend = true;
                             pendingIsContinue = false;
                             pendingPrompt = entered;
                             lastQuestion = entered;
                             tokenInfo.clear();
                         }
-                    } else if (menuSel == 1) { // Continue Chat
+                    } else if (menuSel == 1) {
                         if (apiKey.empty()) {
-                            setDisplay("Please set your Gemini API key first.");
-                        } else if (lastModelReply.empty()) {
+                            setDisplay("Please set your Claude API key first.");
+                        } else if (lastAssistantReply.empty()) {
                             setDisplay("No previous reply yet. Use [Ask Question] first.");
                         } else if (promptText("Continue chat...", "", entered)) {
                             pendingSend = true;
@@ -869,25 +812,24 @@ int main(int argc, char* argv[]) {
                             lastQuestion = entered;
                             tokenInfo.clear();
                         }
-                    } else if (menuSel == 2) { // Set System Message
+                    } else if (menuSel == 2) {
                         if (promptText("System message...", systemMessage, entered)) {
                             systemMessage = entered;
                             setDisplay("System message updated.");
                         }
-                    } else if (menuSel == 3) { // Set API Key
-                        if (promptText("Enter Gemini API Key", "", entered)) {
+                    } else if (menuSel == 3) {
+                        if (promptText("Enter Claude API Key", "", entered)) {
                             apiKey = entered;
                             saveApiKey(apiKey);
                             setDisplay("API key saved to " + std::string(API_KEY_PATH));
                         }
-                    } else if (menuSel == 4) { // Settings
+                    } else if (menuSel == 4) {
                         mode = ScreenMode::Settings;
                         menuSel = 0;
                     }
                 }
             }
 
-            // 長文回答スクロール（C-Pad 上下 または L / R）
             int maxScroll = std::max(0, static_cast<int>(wrappedLines.size()) - REPLY_VISIBLE_LINES);
             if (kDown & KEY_L) {
                 scrollLine = std::max(0, scrollLine - REPLY_VISIBLE_LINES / 2);
@@ -928,36 +870,33 @@ int main(int argc, char* argv[]) {
             replyBufDirty = false;
         }
 
-        // フレーム描画
         C2D_TextBufClear(g_uiBuf);
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 
-        // ---- 上画面 ----
+        // 上画面
         C2D_TargetClear(top, clrBg);
         C2D_SceneBegin(top);
 
-        drawTextCentered(g_uiBuf, "Gemini3DS", TOP_W / 2.0f, 12.0f, 0.90f, clrText);
+        drawTextCentered(g_uiBuf, "Claude3DS", TOP_W / 2.0f, 12.0f, 0.90f, clrText);
         drawTextCentered(g_uiBuf, "C++ (libctru + citro2d + libcurl)", TOP_W / 2.0f, 40.0f, 0.38f, clrMuted);
         C2D_DrawRectSolid(20.0f, 58.0f, 0.4f, TOP_W - 40.0f, 1.0f, clrLine);
 
         if (mode == ScreenMode::Settings) {
-            char tempStr[48], topPStr[48];
-            std::snprintf(tempStr, sizeof(tempStr), "Temperature: %.2f", temperature);
-            std::snprintf(topPStr, sizeof(topPStr), "Top P: %.2f", topP);
+            char tokStr[48];
+            std::snprintf(tokStr, sizeof(tokStr), "Max Tokens: %d", maxTokens);
             std::string modelStr = std::string("Model: ") + CHAT_MODELS[modelIdx];
 
-            const char* labels[5] = {
+            const char* labels[4] = {
                 modelStr.c_str(),
-                tempStr,
-                topPStr,
+                tokStr,
                 "Reset to Defaults",
                 "Back"
             };
-            float y = 72.0f;
-            for (int i = 0; i < 5; ++i) {
+            float y = 76.0f;
+            for (int i = 0; i < 4; ++i) {
                 std::string line = (i == menuSel) ? (std::string("> ") + labels[i] + " <") : std::string(labels[i]);
                 drawTextCentered(g_uiBuf, line.c_str(), TOP_W / 2.0f, y, 0.56f, (i == menuSel) ? clrAccent : clrText);
-                y += 22.0f;
+                y += 25.0f;
             }
             drawTextCentered(g_uiBuf, "D-Pad Left/Right: Change  B: Back", TOP_W / 2.0f, 218.0f, 0.38f, clrMuted);
         } else {
@@ -981,7 +920,7 @@ int main(int argc, char* argv[]) {
             drawTextCentered(g_uiBuf, "D-Pad: Move  A: Select  Start: Exit", TOP_W / 2.0f, 218.0f, 0.38f, clrMuted);
         }
 
-        // ---- 下画面 ----
+        // 下画面
         C2D_TargetClear(bottom, clrBg);
         C2D_SceneBegin(bottom);
 
@@ -1008,27 +947,25 @@ int main(int argc, char* argv[]) {
 
         C3D_FrameEnd(0);
 
-        // "Thinking..." を描画した直後にブロッキング通信を実行
         if (pendingSend) {
             std::vector<ChatMessage> reqMessages;
-            if (pendingIsContinue && !lastModelReply.empty()) {
+            if (pendingIsContinue && !lastAssistantReply.empty()) {
                 reqMessages = history;
-                reqMessages.push_back({"model", lastModelReply});
+                reqMessages.push_back({"assistant", lastAssistantReply});
             }
             reqMessages.push_back({"user", pendingPrompt});
 
-            ApiResult res = sendGeminiRequest(
+            ApiResult res = sendClaudeRequest(
                 apiKey,
                 CHAT_MODELS[modelIdx],
                 reqMessages,
                 systemMessage,
-                temperature,
-                topP
+                maxTokens
             );
 
             if (res.ok) {
                 history = reqMessages;
-                lastModelReply = res.replyText;
+                lastAssistantReply = res.replyText;
                 tokenInfo = res.tokenInfo;
             } else {
                 tokenInfo.clear();
@@ -1041,13 +978,8 @@ int main(int argc, char* argv[]) {
     C2D_TextBufDelete(g_replyBuf);
     C2D_TextBufDelete(g_uiBuf);
 
-    if (netReady) {
-        curl_global_cleanup();
-    }
-    if (socBuffer) {
-        socExit();
-        free(socBuffer);
-    }
+    if (netReady) curl_global_cleanup();
+    if (socBuffer) { socExit(); free(socBuffer); }
 
     C2D_Fini();
     C3D_Fini();
