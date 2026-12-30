@@ -1,0 +1,407 @@
+name: Build Gemini3DS (.3dsx & .cia) and Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a GitHub Release after build"
+        type: boolean
+        default: true
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".gitignore"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DKP_PACKAGES: "3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib"
+  # true: banner.png があれば bannertool で正規生成（壊れた .bnr の誤使用を防止）
+  # false: リポジトリ直下の banner.bnr を優先使用（正規3Dバナーを使う場合）
+  PREFER_BANNER_PNG: "true"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install host build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git curl ca-certificates unzip build-essential cmake pkg-config \
+            python3 python3-pil ffmpeg
+
+      - name: Install 3DS libraries (dkp-pacman)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! (dkp-pacman -Sy --noconfirm && dkp-pacman -S --noconfirm --needed ${DKP_PACKAGES}); then
+            echo "::warning::dkp-pacman の同期に失敗しました（403等の可能性）。コンテナ内の既存ライブラリで続行します。"
+          fi
+          # 必須ヘッダが存在するか事前チェック（なければコンパイル前に分かりやすく停止）
+          if [ ! -f /opt/devkitpro/portlibs/3ds/include/curl/curl.h ]; then
+            echo "::error::curl/curl.h が見つかりません。3ds-curl のインストールに失敗しています。"
+            exit 1
+          fi
+          if [ ! -f /opt/devkitpro/libctru/include/citro2d.h ]; then
+            echo "::error::citro2d.h が見つかりません。3ds-dev のインストールに失敗しています。"
+            exit 1
+          fi
+
+      - name: Read project metadata and check required files
+        id: info
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f Makefile ]; then
+            echo "::error::リポジトリ直下に Makefile が見つかりません。C++版ファイル構成を確認してください。"
+            exit 1
+          fi
+          if [ ! -f app.rsf ]; then
+            echo "::error::リポジトリ直下に app.rsf が見つかりません（.cia 作成に必須）。StackSize: 0x20000 と soc:U 等を含む app.rsf を配置してください。"
+            exit 1
+          fi
+          if ! grep -q "soc:U" app.rsf; then
+            echo "::warning::app.rsf に 'soc:U' が見当たりません。libcurl 通信（socInit）が実機で失敗する可能性があります。"
+          fi
+
+          read_mk_var() {
+            local key="$1"
+            sed -n "s/^[[:space:]]*${key}[[:space:]]*[:?]*=[[:space:]]*//p" Makefile \
+              | head -n 1 | tr -d '\r' | sed 's/[[:space:]]*$//'
+          }
+
+          target="$(read_mk_var TARGET | sed 's/[[:space:]]*#.*$//' | sed 's/[[:space:]]*$//')"
+          if [ -z "$target" ]; then
+            echo "::error::Makefile から TARGET を読み取れませんでした。"
+            exit 1
+          fi
+
+          app_title="$(read_mk_var APP_TITLE)"
+          [ -n "$app_title" ] || app_title="$target"
+
+          app_desc="$(read_mk_var APP_DESCRIPTION)"
+          [ -n "$app_desc" ] || app_desc="Gemini API client for Nintendo 3DS"
+
+          app_author="$(read_mk_var APP_AUTHOR)"
+          [ -n "$app_author" ] || app_author="Custom Build"
+
+          short_sha="$(echo "${GITHUB_SHA}" | cut -c1-7)"
+          mk_ver="$(read_mk_var VERSION | sed 's/[[:space:]]*#.*$//' | sed 's/^v//' | tr ' /' '__')"
+
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            tag_name="${GITHUB_REF_NAME}"
+            release_name="${app_title} ${tag_name}"
+          elif [ -n "$mk_ver" ]; then
+            tag_name="v${mk_ver}-r${GITHUB_RUN_NUMBER}-${short_sha}"
+            release_name="${app_title} v${mk_ver} (build #${GITHUB_RUN_NUMBER})"
+          else
+            tag_name="build-r${GITHUB_RUN_NUMBER}-${short_sha}"
+            release_name="${app_title} (build #${GITHUB_RUN_NUMBER} / ${short_sha})"
+          fi
+
+          {
+            echo "target=${target}"
+            echo "app_title=${app_title}"
+            echo "app_desc=${app_desc}"
+            echo "app_author=${app_author}"
+            echo "tag_name=${tag_name}"
+            echo "release_name=${release_name}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "TARGET=${target}"
+          echo "TITLE=${app_title}"
+          echo "TAG=${tag_name}"
+
+      - name: Install makerom
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="/tmp/3ds-tools/makerom"
+          rm -rf "$TOOLS_DIR" && mkdir -p "$TOOLS_DIR"
+
+          url="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/3DSGuy/Project_CTR/releases \
+            | python3 - <<'PY' || true
+          import json, sys
+          data = json.load(sys.stdin)
+          for rel in data:
+              for asset in rel.get("assets", []):
+                  name = asset.get("name", "").lower()
+                  if "makerom" in name and "ubuntu" in name and "x86_64" in name and name.endswith(".zip"):
+                      print(asset["browser_download_url"])
+                      raise SystemExit(0)
+          PY
+          )"
+
+          installed=0
+          if [ -n "$url" ]; then
+            echo "Downloading $url"
+            curl -fsSL -o "${TOOLS_DIR}/makerom.zip" "$url"
+            unzip -qo "${TOOLS_DIR}/makerom.zip" -d "${TOOLS_DIR}/bin"
+            bin="$(find "${TOOLS_DIR}/bin" -type f -name makerom | head -n 1 || true)"
+            if [ -n "$bin" ]; then
+              install -m 755 "$bin" /usr/local/bin/makerom
+              if ! ldd /usr/local/bin/makerom 2>&1 | grep -qi 'not found'; then
+                installed=1
+              else
+                echo "Prebuilt makerom has missing shared libraries; building from source."
+                rm -f /usr/local/bin/makerom
+              fi
+            fi
+          fi
+
+          if [ "$installed" = "0" ]; then
+            git clone --depth 1 https://github.com/3DSGuy/Project_CTR.git "${TOOLS_DIR}/src"
+            make -C "${TOOLS_DIR}/src/makerom" deps
+            make -C "${TOOLS_DIR}/src/makerom" -j"$(nproc)"
+            bin="$(find "${TOOLS_DIR}/src/makerom" -type f -name makerom -perm -u+x | head -n 1 || true)"
+            if [ -z "$bin" ]; then
+              echo "::error::makerom のビルド結果が見つかりません。"
+              exit 1
+            fi
+            install -m 755 "$bin" /usr/local/bin/makerom
+          fi
+
+          if ldd /usr/local/bin/makerom 2>&1 | grep -qi 'not found'; then
+            ldd /usr/local/bin/makerom
+            exit 1
+          fi
+          echo "Installed: $(command -v makerom)"
+
+      - name: Install bannertool
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="/tmp/3ds-tools/bannertool"
+          rm -rf "$TOOLS_DIR" && mkdir -p "$TOOLS_DIR"
+
+          url="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/Steveice10/bannertool/releases/latest \
+            | python3 - <<'PY' || true
+          import json, sys
+          data = json.load(sys.stdin)
+          assets = data.get("assets", [])
+          for a in assets:
+              name = a.get("name", "").lower()
+              if "linux" in name and name.endswith(".zip"):
+                  print(a["browser_download_url"])
+                  raise SystemExit(0)
+          for a in assets:
+              name = a.get("name", "").lower()
+              if name.endswith(".zip"):
+                  print(a["browser_download_url"])
+                  raise SystemExit(0)
+          PY
+          )"
+
+          installed=0
+          if [ -n "$url" ]; then
+            echo "Downloading $url"
+            curl -fsSL -o "${TOOLS_DIR}/bannertool.zip" "$url"
+            unzip -qo "${TOOLS_DIR}/bannertool.zip" -d "${TOOLS_DIR}/bin"
+            bin="$(find "${TOOLS_DIR}/bin" -type f -path '*linux*' -name bannertool | head -n 1 || true)"
+            if [ -n "$bin" ]; then
+              install -m 755 "$bin" /usr/local/bin/bannertool
+              if ! ldd /usr/local/bin/bannertool 2>&1 | grep -qi 'not found'; then
+                installed=1
+              else
+                echo "Prebuilt bannertool has missing shared libraries; building from source."
+                rm -f /usr/local/bin/bannertool
+              fi
+            fi
+          fi
+
+          if [ "$installed" = "0" ]; then
+            echo "Building bannertool from source (carstene1ns/3ds-bannertool)..."
+            git clone --depth 1 --recursive https://github.com/carstene1ns/3ds-bannertool.git "${TOOLS_DIR}/src"
+            cmake -S "${TOOLS_DIR}/src" -B "${TOOLS_DIR}/build"
+            cmake --build "${TOOLS_DIR}/build" -j"$(nproc)"
+            bin="$(find "${TOOLS_DIR}/build" -type f -name bannertool -perm -u+x | head -n 1 || true)"
+            if [ -z "$bin" ]; then
+              echo "::error::bannertool のビルド結果が見つかりません。"
+              exit 1
+            fi
+            install -m 755 "$bin" /usr/local/bin/bannertool
+          fi
+
+          echo "Installed: $(command -v bannertool)"
+
+      - name: Prepare CIA assets (icon.icn & banner.bnr)
+        shell: bash
+        env:
+          APP_TITLE: ${{ steps.info.outputs.app_title }}
+          APP_DESCRIPTION: ${{ steps.info.outputs.app_desc }}
+          APP_AUTHOR: ${{ steps.info.outputs.app_author }}
+        run: |
+          set -euo pipefail
+          rm -rf build_cia && mkdir -p build_cia
+
+          # 1) icon_48.png (icon.png が無ければ簡易アイコンを自動生成)
+          python3 - <<'PY'
+          import os
+          from PIL import Image, ImageDraw, ImageFont
+
+          resample = getattr(Image, "Resampling", Image).LANCZOS
+
+          if os.path.isfile("icon.png"):
+              img = Image.open("icon.png").convert("RGBA").resize((48, 48), resample)
+              print("Using icon.png -> build_cia/icon_48.png")
+          else:
+              img = Image.new("RGBA", (48, 48), (46, 91, 219, 255))
+              draw = ImageDraw.Draw(img)
+              draw.rectangle([2, 2, 45, 45], outline=(255, 255, 255, 255), width=2)
+              font = ImageFont.load_default()
+              text = "G3"
+              try:
+                  bbox = draw.textbbox((0, 0), text, font=font)
+                  tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+              except Exception:
+                  tw, th = 12, 10
+              draw.text(((48 - tw) // 2, (48 - th) // 2), text, fill=(255, 255, 255, 255), font=font)
+              print("icon.png not found; generated placeholder build_cia/icon_48.png")
+          img.save("build_cia/icon_48.png")
+          PY
+
+          bannertool makesmdh \
+            -s "${APP_TITLE}" \
+            -l "${APP_DESCRIPTION}" \
+            -p "${APP_AUTHOR}" \
+            -i build_cia/icon_48.png \
+            -o build_cia/icon.icn
+          test -s build_cia/icon.icn
+
+          # 2) banner.bnr
+          use_prebuilt_bnr="no"
+          if [ -f banner.bnr ] && { [ "${PREFER_BANNER_PNG}" != "true" ] || [ ! -f banner.png ]; }; then
+            use_prebuilt_bnr="yes"
+          fi
+
+          if [ "$use_prebuilt_bnr" = "yes" ]; then
+            echo "Copying prebuilt banner.bnr -> build_cia/banner.bnr"
+            cp -f banner.bnr build_cia/banner.bnr
+          else
+            # 音声を準備（banner_audio.wav が無ければ Python で 0.5秒の無音 WAV を生成）
+            if [ -f banner_audio.wav ]; then
+              ffmpeg -y -i banner_audio.wav -t 2.9 -ac 1 -ar 22050 -sample_fmt s16 build_cia/banner_audio.wav
+            else
+              python3 - <<'PY'
+          import wave
+          with wave.open("build_cia/banner_audio.wav", "wb") as w:
+              w.setnchannels(2)
+              w.setsampwidth(2)
+              w.setframerate(22050)
+              w.writeframes(b"\x00" * 44100)
+          print("banner_audio.wav not found; generated silent WAV")
+          PY
+            fi
+
+            # 256x128 バナーPNGを準備（banner.png が無ければ簡易画像を自動生成）
+            python3 - <<'PY'
+          import os
+          from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+          resample = getattr(Image, "Resampling", Image).LANCZOS
+          canvas = Image.new("RGBA", (256, 128), (30, 42, 74, 255))
+
+          if os.path.isfile("banner.png"):
+              src = Image.open("banner.png").convert("RGBA")
+              fitted = ImageOps.contain(src, (256, 128), method=resample)
+              x = (256 - fitted.width) // 2
+              y = (128 - fitted.height) // 2
+              canvas.paste(fitted, (x, y), fitted)
+              print("Using banner.png -> build_cia/banner_256x128.png")
+          else:
+              draw = ImageDraw.Draw(canvas)
+              draw.rectangle([6, 6, 249, 121], outline=(130, 170, 255, 255), width=2)
+              font = ImageFont.load_default()
+              text = os.environ.get("APP_TITLE", "Gemini3DS")
+              try:
+                  bbox = draw.textbbox((0, 0), text, font=font)
+                  tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+              except Exception:
+                  tw, th = len(text) * 6, 10
+              draw.text(((256 - tw) // 2, (128 - th) // 2), text, fill=(255, 255, 255, 255), font=font)
+              print("banner.png not found; generated placeholder build_cia/banner_256x128.png")
+          canvas.save("build_cia/banner_256x128.png")
+          PY
+
+            bannertool makebanner \
+              -i build_cia/banner_256x128.png \
+              -a build_cia/banner_audio.wav \
+              -o build_cia/banner.bnr
+          fi
+
+          ls -lh build_cia/icon.icn build_cia/banner.bnr
+          bnr_size="$(stat -c%s build_cia/banner.bnr)"
+          echo "banner.bnr size: ${bnr_size} bytes"
+          if [ "$bnr_size" -eq 0 ]; then
+            echo "::error::banner.bnr のサイズが 0 バイトです。"
+            exit 1
+          fi
+          if [ "$bnr_size" -ge 716800 ]; then
+            echo "::error::banner.bnr が 700KB (716800 bytes) を超えています。"
+            exit 1
+          elif [ "$bnr_size" -ge 409600 ]; then
+            echo "::warning::banner.bnr が 400KB を超えています。実機で表示されない場合は軽量化を推奨します。"
+          fi
+
+      - name: Build .elf, .3dsx, and .cia
+        shell: bash
+        env:
+          TARGET: ${{ steps.info.outputs.target }}
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" "${TARGET}.elf" "${TARGET}.3dsx"
+          test -s "${TARGET}.elf"
+          test -s "${TARGET}.3dsx"
+
+          makerom -f cia -target t \
+            -elf "${TARGET}.elf" \
+            -rsf app.rsf \
+            -banner build_cia/banner.bnr \
+            -icon build_cia/icon.icn \
+            -o "${TARGET}.cia"
+          test -s "${TARGET}.cia"
+
+          ls -lh "${TARGET}.3dsx" "${TARGET}.cia"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.info.outputs.target }}-${{ steps.info.outputs.tag_name }}
+          path: |
+            ${{ steps.info.outputs.target }}.3dsx
+            ${{ steps.info.outputs.target }}.cia
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.publish_release)
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.info.outputs.tag_name }}
+          name: ${{ steps.info.outputs.release_name }}
+          files: |
+            ${{ steps.info.outputs.target }}.3dsx
+            ${{ steps.info.outputs.target }}.cia
